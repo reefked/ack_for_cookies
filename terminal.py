@@ -255,7 +255,7 @@ def run():
         while True:
             # --- LOOKING FOR A DEPOT -------------------------------------
             ui.say(ui.color("Terminal started, listening for offers...", ui.BOLD))
-            with ui.Spinner("Listening for offers on UDP port 13137"):
+            with ui.Spinner(f"Listening for offers on UDP port {proto.OFFER_UDP_PORT}"):
                 # A new socket each time, so we never read old offers from the buffer.
                 with open_offer_socket() as offer_sock:
                     depot_ip, depot_port, depot_name = wait_for_offer(offer_sock,
