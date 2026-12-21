@@ -53,6 +53,7 @@ ALIVE_CHECK_INTERVAL_SECONDS = 2        # how often waiting Terminals are checke
 DASHBOARD_INTERVAL_SECONDS = 30
 ACCEPT_ERROR_PAUSE_SECONDS = 0.5        # pause after an accept() error, so errors cannot spin the CPU
 
+ANONYMOUS_NAME = "Anonymous"            # used when a Terminal sends an empty citizen name
 FAKE_RIVAL_NAME = "Unit 7 (decommissioned)"
 WORST_PETITION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worst-petition.txt")
 FALLBACK_WORST_PETITION = "I do not work. I do not plan to work. Give me food anyway."
@@ -89,9 +90,14 @@ class Petition:
         return self.sock is None
 
     def deliver(self, verdict):
-        """Hand the verdict to the Terminal's thread (None = no verdict, just close)."""
-        self.verdict = verdict
-        self.ready.set()
+        """Hand the verdict to the Terminal's thread (None = no verdict, just close).
+
+        Only the first call counts, so a fallback verdict can never replace
+        one that was already given.
+        """
+        if not self.ready.is_set():
+            self.verdict = verdict
+            self.ready.set()
 
 
 class DepotStats:
@@ -179,16 +185,21 @@ def get_local_ip():
 def connection_is_alive(sock):
     """Check, without blocking, whether a waiting Terminal is still connected.
 
-    select() with timeout 0 tells us if the socket is readable. A waiting
-    Terminal sends nothing, so "readable" means it closed the connection
-    (recv returns b"") or reset it (recv raises). MSG_PEEK looks without
-    consuming anything.
+    select() with timeout 0 tells us if the socket is readable. MSG_PEEK
+    looks at the data without consuming it.
+
+    recv() returning b"" only means the Terminal will not SEND any more. A
+    Terminal may close just its sending side after the petition
+    (shutdown(SHUT_WR)) and still wait for the verdict, so b"" does NOT
+    count as gone. Only an error (for example a reset) means the Terminal
+    is really gone. If a Terminal that sent b"" has in fact left, sending
+    its verdict later fails, and handle_terminal() handles that.
     """
     try:
         readable, _, _ = select.select([sock], [], [], 0)
-        if not readable:
-            return True
-        return sock.recv(1, socket.MSG_PEEK) != b""
+        if readable:
+            sock.recv(1, socket.MSG_PEEK)
+        return True
     except (OSError, ValueError):
         return False
 
@@ -280,6 +291,22 @@ class Matchmaker:
 # Judging
 # ---------------------------------------------------------------------------
 def judge_pair(petition0, petition1):
+    """Judge thread: judge one pair, and make sure both sides always get an answer.
+
+    Any unexpected error (not only OverseerError) would otherwise leave both
+    Terminals waiting until their timeout, so everything is caught here and
+    turned into result 0xF.
+    """
+    try:
+        _judge(petition0, petition1)
+    except Exception:              # deliberately broad: this thread must never die silently
+        log.exception("unexpected error while judging %s vs %s", petition0.citizen, petition1.citizen)
+        stats.add("unavailable_verdicts")
+        petition0.deliver((protocol.RESULT_UNAVAILABLE, petition1.citizen, UNAVAILABLE_MESSAGE))
+        petition1.deliver((protocol.RESULT_UNAVAILABLE, petition0.citizen, UNAVAILABLE_MESSAGE))
+
+
+def _judge(petition0, petition1):
     """Ask the Overseer about one pair and hand each side its verdict."""
     ui.say(ui.color(f"  Judging: {petition0.citizen}  vs  {petition1.citizen}  "
                     f"(the Overseer is thinking...)", ui.CYAN))
@@ -323,6 +350,8 @@ def handle_terminal(conn, address, matchmaker):
             stats.add("bad_petitions")
             log.warning("dropped connection from %s: %s", who, err)
             return
+        # An empty name could make the Overseer reject the whole pair, hurting the rival too.
+        citizen = citizen.strip() or ANONYMOUS_NAME
 
         stats.add("terminals_served")
         ui.say(f"  Petition from {ui.color(citizen, ui.BOLD)} ({who}), "
