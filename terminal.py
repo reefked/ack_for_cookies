@@ -1,3 +1,11 @@
+"""The Terminal (client): finds a Depot, sends a petition and shows the verdict.
+
+It has three states and runs until Ctrl+C:
+  1. Startup               - ask the user for a name and a petition
+  2. Looking for a Depot   - listen for a valid UDP offer
+  3. Waiting for a verdict - send the petition over TCP and wait
+"""
+
 import json
 import os
 import socket
