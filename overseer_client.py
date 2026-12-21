@@ -40,9 +40,10 @@ class OverseerError(Exception):
 class _RetryableError(Exception):
     """One attempt failed in a way that a later attempt might fix."""
 
-    def __init__(self, message, retry_after=None):
+    def __init__(self, message, retry_after=None, status=None):
         super().__init__(message)
         self.retry_after = retry_after  # seconds the Overseer asked us to wait, or None
+        self.status = status            # the HTTP status code, or None if there was no answer
 
 
 # Every Depot thread shares one rate limit. When the Overseer answers one thread
@@ -64,6 +65,67 @@ def _seconds_until_unblocked():
     """Return how long the shared Retry-After still asks us to wait (0 if not at all)."""
     with _blocked_until_lock:
         return max(0.0, _blocked_until - time.monotonic())
+
+
+class OverseerStats:
+    """Statistics about the Overseer, shared by every Depot thread.
+
+    Several threads call ask_overseer() at the same time, and "count += 1" is
+    not atomic: two threads can read the same old value, and one increase is
+    lost. So every update and every read holds the lock.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._verdicts = 0          # ask_overseer() calls that returned a verdict
+        self._no_verdicts = 0       # calls that raised OverseerError (the Depot sends 0xF)
+        self._errors_survived = 0   # failed attempts inside calls that still got a verdict
+        self._rate_limited = 0      # answers with status 429 (too many requests)
+        self._total_seconds = 0.0   # time of all successful calls, retries included
+        self._slowest_seconds = 0.0
+
+    def record_verdict(self, seconds, failed_attempts):
+        """A call returned a verdict after seconds, despite failed_attempts failures."""
+        with self._lock:
+            self._verdicts += 1
+            self._errors_survived += failed_attempts
+            self._total_seconds += seconds
+            self._slowest_seconds = max(self._slowest_seconds, seconds)
+
+    def record_no_verdict(self):
+        """A call gave up without a verdict."""
+        with self._lock:
+            self._no_verdicts += 1
+
+    def record_rate_limited(self):
+        """The Overseer answered 429."""
+        with self._lock:
+            self._rate_limited += 1
+
+    def snapshot(self):
+        """Return a copy of all the numbers, taken at one moment."""
+        with self._lock:
+            average = self._total_seconds / self._verdicts if self._verdicts else 0.0
+            return {
+                "verdicts": self._verdicts,
+                "no_verdicts": self._no_verdicts,
+                "errors_survived": self._errors_survived,
+                "rate_limited": self._rate_limited,
+                "average_seconds": average,
+                "slowest_seconds": self._slowest_seconds,
+            }
+
+
+_stats = OverseerStats()
+
+
+def overseer_stats():
+    """Return the Overseer statistics so far, as a dict (for the Depot's dashboard).
+
+    Keys: verdicts, no_verdicts, errors_survived, rate_limited,
+    average_seconds and slowest_seconds (of successful calls, retries included).
+    """
+    return _stats.snapshot()
 
 
 def _sleep_unless_past(deadline, seconds):
@@ -142,7 +204,7 @@ def _post_once(body, timeout):
         message = f"HTTP {error.code}: {_error_message(error)}"
         if (error.code == HTTP_TOO_MANY_REQUESTS or error.code >= HTTP_FIRST_SERVER_ERROR
                 or retry_after is not None):
-            raise _RetryableError(message, retry_after) from error
+            raise _RetryableError(message, retry_after, error.code) from error
         # Any other 4xx means our request is wrong; sending it again will not help.
         raise OverseerError(message) from error
     except (OSError, http.client.HTTPException) as error:
@@ -163,7 +225,8 @@ def ask_overseer(citizen0, petition0, citizen1, petition1):
     after at most MAX_ATTEMPTS attempts and about OVERALL_DEADLINE_SECONDS.
     """
     body = _request_body(citizen0, petition0, citizen1, petition1)
-    deadline = time.monotonic() + OVERALL_DEADLINE_SECONDS
+    started = time.monotonic()
+    deadline = started + OVERALL_DEADLINE_SECONDS
     delay = FIRST_RETRY_DELAY_SECONDS
     last_error = "the deadline passed before the first attempt"
     attempts_made = 0
@@ -175,11 +238,13 @@ def ask_overseer(citizen0, petition0, citizen1, petition1):
         attempts_made += 1
         timeout = min(REQUEST_TIMEOUT_SECONDS, deadline - time.monotonic())
         try:
-            return _post_once(body, timeout)
+            verdict = _post_once(body, timeout)
         except _RetryableError as error:
             last_error = str(error)
             log.warning("Overseer attempt %d of %d failed: %s",
                         attempts_made, MAX_ATTEMPTS, last_error)
+            if error.status == HTTP_TOO_MANY_REQUESTS:
+                _stats.record_rate_limited()
             if attempts_made == MAX_ATTEMPTS:
                 break
             if error.retry_after is not None:
@@ -189,7 +254,16 @@ def ask_overseer(citizen0, petition0, citizen1, petition1):
                 delay *= 2  # exponential backoff, so a restarting Overseer is not flooded
             else:
                 break
+        except OverseerError:
+            # The Overseer refused our request for good (a 4xx): no retry.
+            _stats.record_no_verdict()
+            raise
+        else:
+            # Every attempt before this one failed, and we survived them.
+            _stats.record_verdict(time.monotonic() - started, attempts_made - 1)
+            return verdict
 
+    _stats.record_no_verdict()
     raise OverseerError(f"no verdict after {attempts_made} attempt(s): {last_error}")
 
 
@@ -230,6 +304,14 @@ def _check_verdict():
         return
     print(f"POST /adjudicate: winner is petition {winner} ({time.monotonic() - start:.1f}s)")
     print(f"Rationale: {rationale}")
+
+
+def _print_stats():
+    """Print the statistics that ask_overseer() collected during this run."""
+    stats = overseer_stats()
+    print(f"Statistics: {stats['verdicts']} verdict(s), {stats['no_verdicts']} without a verdict, "
+          f"{stats['errors_survived']} error(s) survived, {stats['rate_limited']} rate-limited, "
+          f"average {stats['average_seconds']:.1f}s, slowest {stats['slowest_seconds']:.1f}s")
 
 
 def _probe_rate_limit(max_requests):
@@ -276,6 +358,7 @@ def _lab_check():
     print(f"Overseer at {OVERSEER_BASE_URL}")
     if _check_health():
         _check_verdict()
+        _print_stats()
     if args.rate_limit:
         _probe_rate_limit(args.rate_limit)
 

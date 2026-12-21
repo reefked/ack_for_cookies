@@ -83,6 +83,10 @@ class AskOverseerTests(unittest.TestCase):
     def setUp(self):
         overseer_client._blocked_until = 0.0  # no Retry-After left over from another test
         self.fake = None
+        # Fresh statistics for every test, put back afterwards.
+        stats_patch = mock.patch.object(overseer_client, "_stats", overseer_client.OverseerStats())
+        stats_patch.start()
+        self.addCleanup(stats_patch.stop)
 
     def tearDown(self):
         if self.fake:
@@ -166,6 +170,65 @@ class AskOverseerTests(unittest.TestCase):
             self.ask(reply(delay=2), REQUEST_TIMEOUT_SECONDS=0.3, MAX_ATTEMPTS=1)
         self.assertLess(time.monotonic() - start, 1.5)
 
+    def test_stats_start_at_zero(self):
+        self.assertEqual(overseer_client.overseer_stats(), {
+            "verdicts": 0, "no_verdicts": 0, "errors_survived": 0, "rate_limited": 0,
+            "average_seconds": 0.0, "slowest_seconds": 0.0})
+
+    def test_stats_count_a_survived_error(self):
+        self.ask(reply(500), reply())
+        stats = overseer_client.overseer_stats()
+        self.assertEqual((stats["verdicts"], stats["errors_survived"], stats["no_verdicts"]),
+                         (1, 1, 0))
+        self.assertGreater(stats["average_seconds"], 0)
+        self.assertEqual(stats["slowest_seconds"], stats["average_seconds"])
+
+    def test_stats_count_rate_limiting(self):
+        self.ask(reply(429, headers={"Retry-After": "0"}), reply())
+        stats = overseer_client.overseer_stats()
+        self.assertEqual((stats["verdicts"], stats["rate_limited"], stats["errors_survived"]),
+                         (1, 1, 1))
+
+    def test_stats_count_giving_up(self):
+        with self.assertRaises(overseer_client.OverseerError):
+            self.ask(*[reply(503)] * 3)
+        stats = overseer_client.overseer_stats()
+        # Errors in a call that never got a verdict were not survived.
+        self.assertEqual((stats["verdicts"], stats["no_verdicts"], stats["errors_survived"]),
+                         (0, 1, 0))
+        self.assertEqual(stats["average_seconds"], 0.0)
+
+    def test_stats_count_a_refused_request(self):
+        with self.assertRaises(overseer_client.OverseerError):
+            self.ask(reply(400, {"error": "text too long"}))
+        self.assertEqual(overseer_client.overseer_stats()["no_verdicts"], 1)
+
+    def test_stats_average_and_slowest(self):
+        stats = overseer_client.OverseerStats()
+        for seconds in (2.0, 6.0, 4.0):
+            stats.record_verdict(seconds, failed_attempts=0)
+        numbers = stats.snapshot()
+        self.assertEqual(numbers["average_seconds"], 4.0)
+        self.assertEqual(numbers["slowest_seconds"], 6.0)
+
+    def test_stats_are_safe_with_many_threads(self):
+        stats = overseer_client.OverseerStats()
+
+        def record_many():
+            for _ in range(2000):
+                stats.record_verdict(1.0, failed_attempts=1)
+                stats.record_rate_limited()
+
+        threads = [threading.Thread(target=record_many) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        numbers = stats.snapshot()
+        self.assertEqual((numbers["verdicts"], numbers["errors_survived"],
+                          numbers["rate_limited"]), (16000, 16000, 16000))
+        self.assertEqual(numbers["average_seconds"], 1.0)
+
     def test_unreachable_overseer(self):
         with self.assertRaises(overseer_client.OverseerError) as caught:
             self.ask(ADJUDICATE_URL=closed_port_url(), MAX_ATTEMPTS=2)
@@ -216,6 +279,14 @@ class LabCheckTests(unittest.TestCase):
         self.assertIn("GET /health: online", printed)
         self.assertIn("winner is petition 1", printed)
         self.assertIn("Petition 1 fixed the router.", printed)
+
+    def test_statistics_line(self):
+        fake = FakeOverseer(reply())
+        with mock.patch.object(overseer_client, "_stats", overseer_client.OverseerStats()):
+            printed = self.run_and_capture(fake, overseer_client._check_verdict,
+                                           overseer_client._print_stats)
+        self.assertIn("Statistics: 1 verdict(s), 0 without a verdict, 0 error(s) survived, "
+                      "0 rate-limited, average", printed)
 
     def test_rate_limit_probe_shows_the_refusal(self):
         fake = FakeOverseer(reply(), reply(429, {"error": "slow down"}, {"Retry-After": "30"}))
