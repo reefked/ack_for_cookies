@@ -1,7 +1,8 @@
 """The Depot (server): sends offers, pairs petitions and returns verdicts.
 
-Chunk D1: the Depot opens its sockets and broadcasts an offer over UDP once
-a second. It does not accept petitions yet (connections wait in the queue).
+Chunk D2: offers (D1) + the Depot accepts TCP connections. Each Terminal
+gets its own thread, which reads one petition and prints it. There is no
+pairing yet, so the Depot then closes the connection without a verdict.
 
 Run:  python3 depot.py [--name "Our Depot"] [--port 5005]
 Stop: Ctrl+C
@@ -12,6 +13,7 @@ import logging
 import socket
 import sys
 import threading
+import time
 
 import protocol
 
@@ -23,6 +25,8 @@ DEFAULT_TCP_PORT = 0                 # 0 = let the OS choose a free port; it goe
 BROADCAST_ADDRESS = "<broadcast>"    # Python's name for 255.255.255.255
 OFFER_INTERVAL_SECONDS = 1
 LISTEN_BACKLOG = 32
+PETITION_READ_TIMEOUT_SECONDS = 15   # a Terminal that connects but sends nothing is dropped
+ACCEPT_ERROR_PAUSE_SECONDS = 0.5     # pause after an accept() error, so errors cannot spin the CPU
 IP_PROBE_HOST = "172.30.0.1"         # the Overseer; used only to find our own IP address
 
 log = logging.getLogger("depot")
@@ -73,6 +77,49 @@ def offer_loop(udp_sock, offer_packet, stop):
             return
 
 
+def close_quietly(sock):
+    """Close a socket, ignoring errors (it may already be broken)."""
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def handle_terminal(conn, address):
+    """Terminal thread: read one petition from this Terminal.
+
+    Anything wrong (bad cookie or type, bad length, the Terminal closing the
+    connection in the middle, or sending nothing for too long) only drops
+    THIS connection; the Depot goes on serving everybody else.
+    """
+    who = f"{address[0]}:{address[1]}"
+    try:
+        conn.settimeout(PETITION_READ_TIMEOUT_SECONDS)
+        try:
+            citizen, text = protocol.read_petition(conn)
+        except (protocol.ProtocolError, ConnectionError, OSError) as err:
+            # socket.timeout is a subclass of OSError, so a silent Terminal lands here too.
+            log.warning("dropped connection from %s: %s", who, err)
+            return
+        print(f"  Petition from {citizen!r} ({who}), {len(text.encode('utf-8'))} bytes: {text[:60]!r}")
+        # Chunk D2: no pairing yet, so the connection is closed without a verdict.
+    finally:
+        close_quietly(conn)
+
+
+def accept_loop(server_sock):
+    """Accept thread: wait in accept() and start one thread per Terminal."""
+    while True:
+        try:
+            conn, address = server_sock.accept()
+        except OSError as err:
+            log.error("accept failed: %s", err)
+            time.sleep(ACCEPT_ERROR_PAUSE_SECONDS)
+            continue
+        threading.Thread(target=handle_terminal, args=(conn, address), daemon=True,
+                         name=f"terminal-{address[0]}:{address[1]}").start()
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Ration Depot (server)")
     parser.add_argument("--name", default=DEFAULT_DEPOT_NAME, help="name sent in the offer")
@@ -100,7 +147,8 @@ def main():
     offers = threading.Thread(target=offer_loop, args=(udp_sock, offer_packet, stop),
                               name="offers", daemon=True)
     offers.start()
-    print("  Sending offers every second. Press Ctrl+C to stop.")
+    threading.Thread(target=accept_loop, args=(server_sock,), name="accept", daemon=True).start()
+    print("  Sending offers every second and accepting petitions. Press Ctrl+C to stop.")
 
     try:
         stop.wait()                     # the main thread sleeps until Ctrl+C
