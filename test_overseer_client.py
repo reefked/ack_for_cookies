@@ -180,7 +180,8 @@ class AskOverseerTests(unittest.TestCase):
         stats = overseer_client.overseer_stats()
         self.assertEqual((stats["verdicts"], stats["errors_survived"], stats["no_verdicts"]),
                          (1, 1, 0))
-        self.assertGreater(stats["average_seconds"], 0)
+        # No "time > 0" check: on Windows the clock moves in 15.6 ms steps, so a fast
+        # local call can measure 0.0. With one verdict, slowest always equals average.
         self.assertEqual(stats["slowest_seconds"], stats["average_seconds"])
 
     def test_stats_count_rate_limiting(self):
