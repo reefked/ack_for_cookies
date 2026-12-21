@@ -59,6 +59,8 @@ WORST_PETITION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "
 FALLBACK_WORST_PETITION = "I do not work. I do not plan to work. Give me food anyway."
 # The Overseer's host, taken from overseer_client.py so the address is defined only once.
 OVERSEER_HOST = urllib.parse.urlsplit(overseer_client.OVERSEER_BASE_URL).hostname
+# "petition 0" / "petition 1" in the Overseer's rationale, so we can put the names in.
+PETITION_REFERENCE = re.compile(r"\bpetition\s*([01])\b", re.IGNORECASE)
 UNAVAILABLE_MESSAGE = ("The Overseer did not answer. The Depot apologises on behalf of the "
                        "Collective. Nobody eats from this pair; please try again.")
 
@@ -205,11 +207,16 @@ def connection_is_alive(sock):
 
 
 def name_the_citizens(rationale, citizen0, citizen1):
-    """Replace "petition 0" / "petition 1" in the rationale with the citizens' names."""
-    for index, name in ((0, citizen0), (1, citizen1)):
-        pattern = re.compile(rf"\bpetition\s*{index}\b", re.IGNORECASE)
-        rationale = pattern.sub(lambda _match, n=name: n, rationale)
-    return rationale
+    """Replace "petition 0" / "petition 1" in the rationale with the citizens' names.
+
+    Both are replaced in ONE pass. Replacing "petition 0" first and then
+    "petition 1" would break when a citizen is creatively named, say,
+    "petition 1": the second step would also replace the name inserted by
+    the first. A function as the replacement also keeps names with "\\"
+    in them from being read as regex syntax.
+    """
+    names = (citizen0, citizen1)
+    return PETITION_REFERENCE.sub(lambda match: names[int(match.group(1))], rationale)
 
 
 def close_quietly(sock):
