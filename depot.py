@@ -129,7 +129,12 @@ class DepotStats:
             self.slowest_verdict = max(self.slowest_verdict, seconds)
 
     def lines(self, waiting_now):
-        """The dashboard text, as a list of lines."""
+        """The dashboard text, as a list of lines.
+
+        The Overseer numbers (errors survived, 429 answers) are counted inside
+        overseer_client.py, where the retries happen, so we read them from there.
+        """
+        overseer = overseer_client.overseer_stats()
         with self._lock:
             uptime = int(time.monotonic() - self.started)
             average = self.total_verdict_time / self.pairs_judged if self.pairs_judged else 0.0
@@ -140,6 +145,8 @@ class DepotStats:
                 f"Pairs judged:               {self.pairs_judged}",
                 f"Fake rivals created:        {self.fake_rivals}",
                 f"Pairs with no verdict (0xF): {self.unavailable_verdicts}",
+                f"Overseer errors survived:   {overseer['errors_survived']}",
+                f"Overseer rate limits (429): {overseer['rate_limited']}",
                 f"Bad / dropped petitions:    {self.bad_petitions}",
                 f"Left while waiting:         {self.disconnected_while_waiting}",
                 f"Average verdict time:       {average:.1f}s",
