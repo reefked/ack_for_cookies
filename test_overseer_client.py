@@ -3,8 +3,10 @@
 Run with: python -m unittest
 """
 
+import contextlib
 import email.utils
 import http.server
+import io
 import json
 import socket
 import threading
@@ -189,6 +191,40 @@ class HealthTests(unittest.TestCase):
                     self.assertFalse(overseer_client.overseer_is_online())
         finally:
             fake.close()
+
+
+class LabCheckTests(unittest.TestCase):
+    """The "python3 overseer_client.py" lab check, against the fake Overseer."""
+
+    def run_and_capture(self, fake, *functions):
+        """Run lab-check functions against the fake Overseer and return what they print."""
+        output = io.StringIO()
+        urls = {"HEALTH_URL": fake.base_url + "/health",
+                "ADJUDICATE_URL": fake.base_url + "/adjudicate"}
+        try:
+            with mock.patch.multiple(overseer_client, **urls), contextlib.redirect_stdout(output):
+                for function in functions:
+                    function()
+        finally:
+            fake.close()
+        return output.getvalue()
+
+    def test_health_and_one_verdict(self):
+        fake = FakeOverseer(reply(body={"status": "online"}), reply())
+        printed = self.run_and_capture(fake, overseer_client._check_health,
+                                       overseer_client._check_verdict)
+        self.assertIn("GET /health: online", printed)
+        self.assertIn("winner is petition 1", printed)
+        self.assertIn("Petition 1 fixed the router.", printed)
+
+    def test_rate_limit_probe_shows_the_refusal(self):
+        fake = FakeOverseer(reply(), reply(429, {"error": "slow down"}, {"Retry-After": "30"}))
+        printed = self.run_and_capture(fake, lambda: overseer_client._probe_rate_limit(5))
+        self.assertIn("request 1: HTTP 200", printed)
+        self.assertIn("request 2: HTTP 429", printed)
+        self.assertIn("Retry-After: 30", printed)
+        self.assertIn("slow down", printed)
+        self.assertEqual(len(fake.requests), 2)  # it stops at the first refusal
 
 
 class RetryAfterTests(unittest.TestCase):

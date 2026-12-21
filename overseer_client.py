@@ -5,6 +5,7 @@ returns a verdict or raises OverseerError, so the Depot can always answer its
 Terminals (with result 0xF when there is no verdict).
 """
 
+import argparse
 import email.utils
 import http.client
 import json
@@ -113,6 +114,14 @@ def _parse_verdict(raw):
     return int(winner), rationale
 
 
+def _request_body(citizen0, petition0, citizen1, petition1):
+    """Build the JSON body of POST /adjudicate, as UTF-8 bytes."""
+    return json.dumps({"petitions": [
+        {"citizen": citizen0[:MAX_CITIZEN_CHARS], "text": petition0},
+        {"citizen": citizen1[:MAX_CITIZEN_CHARS], "text": petition1},
+    ]}).encode("utf-8")
+
+
 def _post_once(body, timeout):
     """Send one POST /adjudicate and return (winner, rationale).
 
@@ -153,10 +162,7 @@ def ask_overseer(citizen0, petition0, citizen1, petition1):
     rate-limited. Raises OverseerError if there is still no valid verdict,
     after at most MAX_ATTEMPTS attempts and about OVERALL_DEADLINE_SECONDS.
     """
-    body = json.dumps({"petitions": [
-        {"citizen": citizen0[:MAX_CITIZEN_CHARS], "text": petition0},
-        {"citizen": citizen1[:MAX_CITIZEN_CHARS], "text": petition1},
-    ]}).encode("utf-8")
+    body = _request_body(citizen0, petition0, citizen1, petition1)
     deadline = time.monotonic() + OVERALL_DEADLINE_SECONDS
     delay = FIRST_RETRY_DELAY_SECONDS
     last_error = "the deadline passed before the first attempt"
@@ -194,3 +200,85 @@ def overseer_is_online():
             return json.loads(response.read()).get("status") == "online"
     except (OSError, http.client.HTTPException, ValueError, AttributeError):
         return False
+
+
+# ---------------------------------------------------------------------------
+# Lab check. Run in the lab workspace:   python3 overseer_client.py
+# It tests this module against the real Overseer, without a Depot.
+# ---------------------------------------------------------------------------
+SAMPLE_PETITIONS = (("Ada", "I repaired relay 12 in Sector 7 last night."),
+                    ("Boris", "Give me food now."))
+
+
+def _check_health():
+    """Print whether GET /health answers, and how long it took. Returns True if online."""
+    start = time.monotonic()
+    online = overseer_is_online()
+    state = "online" if online else "NOT reachable"
+    print(f"GET /health: {state} ({time.monotonic() - start:.1f}s)")
+    return online
+
+
+def _check_verdict():
+    """Ask for one real verdict through ask_overseer() and print it with its timing."""
+    (name0, text0), (name1, text1) = SAMPLE_PETITIONS
+    start = time.monotonic()
+    try:
+        winner, rationale = ask_overseer(name0, text0, name1, text1)
+    except OverseerError as error:
+        print(f"POST /adjudicate failed after {time.monotonic() - start:.1f}s: {error}")
+        return
+    print(f"POST /adjudicate: winner is petition {winner} ({time.monotonic() - start:.1f}s)")
+    print(f"Rationale: {rationale}")
+
+
+def _probe_rate_limit(max_requests):
+    """Send raw requests, without retries, until the Overseer refuses one.
+
+    Prints the refusal's status, headers and body, to see what the Overseer
+    really sends (for example 429 with Retry-After).
+    """
+    body = _request_body(*SAMPLE_PETITIONS[0], *SAMPLE_PETITIONS[1])
+    for number in range(1, max_requests + 1):
+        request = urllib.request.Request(
+            ADJUDICATE_URL, data=body, method="POST",
+            headers={"Content-Type": "application/json"})
+        start = time.monotonic()
+        try:
+            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                response.read()
+                print(f"request {number}: HTTP {response.status} "
+                      f"({time.monotonic() - start:.1f}s)")
+        except urllib.error.HTTPError as error:
+            print(f"request {number}: HTTP {error.code} {error.reason} "
+                  f"({time.monotonic() - start:.1f}s)")
+            for name, value in error.headers.items():
+                print(f"  {name}: {value}")
+            print(f"  body: {error.read()[:500]!r}")
+            return
+        except (OSError, http.client.HTTPException) as error:
+            print(f"request {number}: failed: {error!r}")
+            return
+    print(f"The Overseer accepted all {max_requests} requests.")
+
+
+def _lab_check():
+    """Command line: check /health and one verdict; optionally probe the rate limit."""
+    parser = argparse.ArgumentParser(description="Check the Overseer from the lab workspace.")
+    parser.add_argument(
+        "--rate-limit", type=int, metavar="N",
+        help="also send up to N quick requests to see how the Overseer refuses them "
+             "(this may block your workspace for a while)")
+    args = parser.parse_args()
+    # Show ask_overseer()'s warnings about failed attempts on the screen.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
+                        datefmt="%H:%M:%S")
+    print(f"Overseer at {OVERSEER_BASE_URL}")
+    if _check_health():
+        _check_verdict()
+    if args.rate_limit:
+        _probe_rate_limit(args.rate_limit)
+
+
+if __name__ == "__main__":
+    _lab_check()
