@@ -40,7 +40,7 @@ import ui
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-DEFAULT_DEPOT_NAME = "Depot of the Resistance"
+DEFAULT_DEPOT_NAME = "Ack for cookies"
 DEFAULT_TCP_PORT = 0                    # 0 = let the OS pick a free port; it goes in the offer
 BROADCAST_ADDRESS = "<broadcast>"       # Python's name for 255.255.255.255
 OFFER_INTERVAL_SECONDS = 1.0
