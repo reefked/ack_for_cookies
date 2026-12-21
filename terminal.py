@@ -74,6 +74,7 @@ def request_verdict(depot_ip, depot_port, citizen, petition_text):
         conn.settimeout(VERDICT_TIMEOUT_SECONDS)
         return proto.read_verdict(conn)
 
+
 class TerminalStats:
     """Rations won and lost, win rate, timing, and the harshest rationale."""
 
@@ -86,6 +87,7 @@ class TerminalStats:
         self.harshest = ""          # the longest rationale received on a loss
 
     def record(self, result, seconds, rationale):
+        """Add one verdict to the statistics."""
         self.rounds += 1
         self.total_wait += seconds
         if result == proto.RESULT_GRANTED:
@@ -98,6 +100,7 @@ class TerminalStats:
             self.unavailable += 1
 
     def lines(self):
+        """Return the statistics as lines of text for a box."""
         judged = self.won + self.lost
         rate = 100.0 * self.won / judged if judged else 0.0
         average = self.total_wait / self.rounds if self.rounds else 0.0
@@ -125,6 +128,7 @@ class PetitionHistory:
             pass                    # no history yet, or a broken file: start fresh
 
     def add(self, text, result):
+        """Remember a petition and its result, and save the file."""
         self.entries.append({"text": text, "result": RESULT_NAMES.get(result, "?")})
         try:
             with open(self.path, "w", encoding="utf-8") as f:
@@ -133,6 +137,7 @@ class PetitionHistory:
             pass                    # history is a nice-to-have; never crash for it
 
     def last(self):
+        """Return the previous petition, or None."""
         return self.entries[-1]["text"] if self.entries else None
 
     def winners(self):
@@ -146,9 +151,12 @@ class PetitionHistory:
 
 
 def read_line(prompt):
-    """input() that turns end-of-input (Ctrl+D) into a clean exit."""
+    """input() that turns end-of-input (Ctrl+D) into a clean exit.
+
+    Bytes that are not valid text become "?", so they can't crash us later.
+    """
     try:
-        return input(prompt)
+        return input(prompt).encode("utf-8", errors="replace").decode("utf-8")
     except EOFError:
         raise KeyboardInterrupt from None
 
@@ -162,12 +170,13 @@ def ask_citizen_name():
             continue
         on_the_wire = proto.decode_name(proto.encode_name(name))
         if on_the_wire != name:
-            ui.say(ui.color(f"  Names are limited to {proto.NAME_FIELD_LEN} bytes; "
+            ui.say(ui.color(f"  Names are limited to {proto.NAME_SIZE} bytes; "
                             f"you will be known as {on_the_wire!r}", ui.YELLOW))
         return on_the_wire
 
 
 def read_best_petition():
+    """Return the text of best-petition.txt, or None if it cannot be read."""
     try:
         with open(BEST_PETITION_FILE, encoding="utf-8") as f:
             return f.read().strip()
@@ -175,7 +184,8 @@ def read_best_petition():
         return None
 
 
-def compose_petition(history):    
+def compose_petition(history):
+    """Ask for a petition until it has a legal size. Shortcuts reuse old ones."""
     ui.say(ui.color("Write your petition (one line). Shortcuts: /best  /last  /win", ui.DIM))
     while True:
         text = read_line(ui.color("Petition> ", ui.BOLD)).strip()
@@ -196,19 +206,20 @@ def compose_petition(history):
                 continue
             text = winners[0]
 
-        size = proto.petition_byte_length(text)
-        if size < proto.MIN_PETITION_LEN:
+        size = len(text.encode("utf-8"))   # bytes, not characters
+        if size == 0:
             ui.say(ui.color("  An empty petition feeds nobody.", ui.RED))
             continue
-        if size > proto.MAX_PETITION_LEN:
-            ui.say(ui.color(f"  Too long: {size}/{proto.MAX_PETITION_LEN} bytes "
+        if size > proto.MAX_PETITION_BYTES:
+            ui.say(ui.color(f"  Too long: {size}/{proto.MAX_PETITION_BYTES} bytes "
                             f"(Hebrew letters take 2 bytes each). Shorten it.", ui.RED))
             continue
-        ui.say(ui.color(f"  {size}/{proto.MAX_PETITION_LEN} bytes. Petition accepted.", ui.GREEN))
+        ui.say(ui.color(f"  {size}/{proto.MAX_PETITION_BYTES} bytes. Petition accepted.", ui.GREEN))
         return text
 
 
 def show_verdict(result, rival, rationale, seconds):
+    """Reveal the verdict and the rationale."""
     ui.say(ui.color(ui.OVERSEER_EYE, ui.MAGENTA))
     ui.say(ui.color(f"Your rival was: {rival}   (verdict took {seconds:.1f}s)", ui.DIM))
     ui.dramatic_pause()
@@ -222,7 +233,8 @@ def show_verdict(result, rival, rationale, seconds):
     ui.typewriter(rationale, style=(ui.CYAN,))
 
 
-def run(offer_sock):
+def run():
+    """Run rounds forever: petition, Depot, verdict, statistics."""
     stats = TerminalStats()
     history = PetitionHistory(HISTORY_FILE)
     ignored_depots = {}                     # (ip, port) -> monotonic time until which we skip it
@@ -236,7 +248,10 @@ def run(offer_sock):
             # --- LOOKING FOR A DEPOT -------------------------------------
             ui.say(ui.color("Terminal started, listening for offers...", ui.BOLD))
             with ui.Spinner("Listening for offers on UDP port 13137"):
-                depot_ip, depot_port, depot_name = wait_for_offer(offer_sock, ignored_depots)
+                # A new socket each time, so we never read old offers from the buffer.
+                with open_offer_socket() as offer_sock:
+                    depot_ip, depot_port, depot_name = wait_for_offer(offer_sock,
+                                                                      ignored_depots)
             ui.say(ui.color(f"Received offer from Depot {depot_name} at {depot_ip}", ui.GREEN)
                    + ui.color(f" (TCP port {depot_port})", ui.DIM))
 
@@ -263,18 +278,15 @@ def run(offer_sock):
 
 
 def main():
+    """Start the Terminal. Returns the exit code of the program."""
     ui.say(ui.color(ui.TERMINAL_BANNER, ui.CYAN))
     try:
-        offer_sock = open_offer_socket()
-    except OSError as err:
-        ui.say(ui.color(f"Cannot listen on UDP port {proto.OFFER_UDP_PORT}: {err}", ui.RED))
-        return 1
-    try:
-        run(offer_sock)
+        run()
     except KeyboardInterrupt:
         ui.say(ui.color("\nTerminal closed. The Collective remembers you.", ui.DIM))
-    finally:
-        offer_sock.close()
+    except OSError as err:      # Depot failures are handled in run(), so this is the UDP socket
+        ui.say(ui.color(f"Cannot listen on UDP port {proto.OFFER_UDP_PORT}: {err}", ui.RED))
+        return 1
     return 0
 
 
